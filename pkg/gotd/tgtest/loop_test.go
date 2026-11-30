@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/go-faster/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
@@ -55,6 +56,9 @@ func TestSessionHandle(t *testing.T) {
 				Logger:         log.Named("client"),
 				SessionStorage: storage,
 				RetryInterval:  100 * time.Millisecond,
+				ReconnectionBackoff: func() backoff.BackOff {
+					return backoff.NewConstantBackOff(time.Second)
+				},
 			})
 
 			return client.Run(ctx, func(ctx context.Context) error {
@@ -92,8 +96,8 @@ func TestSessionHandle(t *testing.T) {
 			AuthKeyID: authKey.ID[:],
 		}
 		a.NoError(loader.Save(context.Background(), was))
-		// Allow the one-minute reconnect grace period before the key is replaced.
-		a.NoError(test(loader.Storage, 2*time.Minute, t))
+		// Allow for test server startup as well as the one-minute grace period.
+		a.NoError(test(loader.Storage, 3*time.Minute, t))
 
 		data, err := loader.Load(ctx)
 		a.NoError(err)
