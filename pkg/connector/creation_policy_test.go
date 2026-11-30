@@ -27,6 +27,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
+	"go.mau.fi/mautrix-telegram/pkg/connector/store"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 )
 
@@ -76,6 +77,47 @@ func TestDialogMigrationSkipsUnbridgedChats(t *testing.T) {
 	var count int
 	require.NoError(t, bridgeDB.QueryRow(ctx, "SELECT COUNT(*) FROM portal").Scan(&count))
 	require.Zero(t, count)
+}
+
+func TestForumTopicSyncHonorsCreationLimitAndParentApproval(t *testing.T) {
+	ctx := context.Background()
+	bridgeDB := newPolicyTestDatabase(t)
+	telegramStore := store.NewStore(bridgeDB.Database, nil)
+	require.NoError(t, telegramStore.Upgrade(ctx))
+	tc := &TelegramClient{telegramUserID: 1, main: &TelegramConnector{
+		Bridge: &bridgev2.Bridge{Config: &bridgeconfig.BridgeConfig{}, DB: bridgeDB},
+		Store:  telegramStore,
+	}}
+	tc.main.Config.PortalApproval.Enabled = true
+	tc.main.Config.PortalApproval.Pending.Enabled = true
+	channel := &tg.Channel{ID: 42, Megagroup: true, Forum: true, Title: "Test forum"}
+	parentKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channel.ID, 0)
+	topicKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channel.ID, 2)
+
+	allowed, err := tc.forumTopicSyncAllowed(ctx, topicKey, channel, false)
+	require.NoError(t, err)
+	require.False(t, allowed)
+	approval, err := telegramStore.Approval.GetByPortal(ctx, tc.telegramUserID, parentKey.ID, parentKey.Receiver)
+	require.NoError(t, err)
+	require.Nil(t, approval)
+
+	allowed, err = tc.forumTopicSyncAllowed(ctx, topicKey, channel, true)
+	require.NoError(t, err)
+	require.False(t, allowed)
+	approval, err = telegramStore.Approval.GetByPortal(ctx, tc.telegramUserID, parentKey.ID, parentKey.Receiver)
+	require.NoError(t, err)
+	require.NotNil(t, approval)
+	require.Equal(t, store.PortalApprovalPending, approval.Status)
+
+	approval.Status = store.PortalApprovalAllowed
+	_, err = telegramStore.Approval.Upsert(ctx, *approval, true)
+	require.NoError(t, err)
+	allowed, err = tc.forumTopicSyncAllowed(ctx, topicKey, channel, true)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	allowed, err = tc.forumTopicSyncAllowed(ctx, topicKey, channel, false)
+	require.NoError(t, err)
+	require.False(t, allowed)
 }
 
 func TestMatrixCreationCallsGoThroughPolicy(t *testing.T) {
