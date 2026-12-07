@@ -25,6 +25,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
 
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
 	"go.mau.fi/mautrix-telegram/pkg/connector/store"
@@ -56,7 +57,9 @@ func newPolicyTestDatabase(t *testing.T) *database.Database {
 func TestPollCapabilitiesDoNotCreateGhosts(t *testing.T) {
 	bridgeDB := newPolicyTestDatabase(t)
 	tc := &TelegramClient{main: &TelegramConnector{Bridge: &bridgev2.Bridge{DB: bridgeDB}}}
-	require.False(t, tc.isBotUser(context.Background(), 123))
+	isBot, threaded := tc.isBotUser(context.Background(), 123)
+	require.False(t, isBot)
+	require.False(t, threaded)
 	var count int
 	require.NoError(t, bridgeDB.QueryRow(context.Background(), "SELECT COUNT(*) FROM ghost").Scan(&count))
 	require.Zero(t, count)
@@ -77,6 +80,18 @@ func TestDialogMigrationSkipsUnbridgedChats(t *testing.T) {
 	var count int
 	require.NoError(t, bridgeDB.QueryRow(ctx, "SELECT COUNT(*) FROM portal").Scan(&count))
 	require.Zero(t, count)
+}
+
+func TestGapRecoverySkipsDialogFetchWhenDisabled(t *testing.T) {
+	tc := &TelegramClient{main: &TelegramConnector{}}
+	require.NoError(t, tc.onDifferenceTooLong(context.Background(), 1))
+}
+
+func TestUnsupportedServiceMessageIsNotQueued(t *testing.T) {
+	tc := &TelegramClient{}
+	msg := &tg.MessageService{Action: &tg.MessageActionChatEditTitle{}}
+	require.False(t, isBridgeableServiceMessage(msg))
+	require.NoError(t, tc.handleServiceMessageWithConverter(simplevent.EventMeta{}, msg))
 }
 
 func TestForumTopicSyncHonorsCreationLimitAndParentApproval(t *testing.T) {

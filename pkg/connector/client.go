@@ -122,6 +122,7 @@ type TelegramClient struct {
 	reactionCapsStale         atomic.Bool
 
 	recentMessageRooms *exsync.RingBuffer[networkid.MessageID, networkid.PortalKey]
+	pendingWebPages    *exsync.RingBuffer[networkid.MessageID, *tg.Message]
 	chatMigrateSender  *exsync.Map[int64, bridgev2.EventSender]
 
 	telegramFmtParams *telegramfmt.FormatParams
@@ -143,6 +144,10 @@ type TelegramClient struct {
 	topicMembersLock sync.Mutex
 	topicMembers     map[int64]cachedChannelMembers
 
+	notifyDefaultsLock    sync.Mutex
+	notifyDefaults        map[uint32]*tg.PeerNotifySettings
+	notifyDefaultsRetryAt time.Time
+
 	forbiddenSenderChecks *exsync.Map[string, time.Time]
 
 	takeoutLock        sync.Mutex
@@ -163,6 +168,7 @@ type TelegramClient struct {
 var (
 	_ bridgev2.NetworkAPI                        = (*TelegramClient)(nil)
 	_ bridgev2.MatrixSendErrorHandlingNetworkAPI = (*TelegramClient)(nil)
+	_ bridgev2.NetworkAPIWithUserID              = (*TelegramClient)(nil)
 )
 
 var messageLinkRegex = regexp.MustCompile(`^https?://t(?:elegram)?\.(?:me|dog)/([A-Za-z][A-Za-z0-9_]{3,31}[A-Za-z0-9]|[Cc]/[0-9]{1,20})/([0-9]{1,20})(?:/([0-9]{1,20}))?$`)
@@ -221,6 +227,8 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		stickerPacksByID:   map[int64]*stickerPackCache{},
 
 		recentMessageRooms:    exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
+		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *tg.Message](32),
+		notifyDefaults:        map[uint32]*tg.PeerNotifySettings{},
 		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),
 		forbiddenSenderChecks: exsync.NewMap[string, time.Time](),
 
@@ -237,37 +245,14 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 
 	client.updatesManager = updates.New(updates.Config{
 		OnNotChannelMember: client.onNotChannelMember,
+		OnDiffTooLong:      client.onDifferenceTooLong,
 		OnDifferenceStuck:  client.onDifferenceStuck,
 		OnEntities:         client.onEntitiesWrapper,
-		OnChannelTooLong: func(channelID int64) error {
-			// TODO resync topics?
-			res := tc.Bridge.QueueRemoteEvent(login, &simplevent.ChatResync{
-				EventMeta: simplevent.EventMeta{
-					Type: bridgev2.RemoteEventChatResync,
-					LogContext: func(c zerolog.Context) zerolog.Context {
-						return c.Str("update", "channel_too_long").Int64("channel_id", channelID)
-					},
-					PortalKey: client.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0),
-				},
-				CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
-					return true, nil
-				},
-			})
-			if err := resultToError(res); err != nil {
-				return err
-			}
-			ctx := login.Log.With().Int64("channel_id", channelID).Logger().WithContext(tc.Bridge.BackgroundCtx)
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if err := client.syncChannelReadState(ctx, channelID); err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to sync channel read state after too long")
-			}
-			return nil
-		},
-		Handler:      client.dispatcher,
-		Logger:       zaplog.Named("gaps"),
-		Storage:      client.ScopedStore,
-		AccessHasher: client.ScopedStore,
+		OnChannelTooLong:   client.onChannelTooLong,
+		Handler:            client.dispatcher,
+		Logger:             zaplog.Named("gaps"),
+		Storage:            client.ScopedStore,
+		AccessHasher:       client.ScopedStore,
 	})
 	resolver, err := GetProxyResolver(tc.Config.ProxyConfig)
 	if err != nil {
@@ -421,6 +406,76 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 	}
 
 	return &client, err
+}
+
+func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
+	log := tc.userLogin.Log.With().Str("action", "resync channel after too long").Int64("channel_id", channelID).Logger()
+	ctx, cancel := context.WithTimeout(log.WithContext(tc.clientCtx), 30*time.Second)
+	defer cancel()
+	generalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0)
+	generalPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, generalKey)
+	if err != nil {
+		return fmt.Errorf("failed to get channel portal: %w", err)
+	}
+	var topics []int
+	if tc.main.Config.Sync.TopicUpdateLimit != 0 && !tc.metadata.IsBot {
+		topics, err = tc.main.Store.Topic.GetAll(ctx, channelID)
+		if err != nil {
+			return fmt.Errorf("failed to get topics of channel: %w", err)
+		}
+	}
+	if (generalPortal == nil || generalPortal.MXID == "") && len(topics) == 0 {
+		return nil
+	}
+	generalResync := &simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{
+			Type: bridgev2.RemoteEventChatResync,
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.Str("update", "channel_too_long").Int64("channel_id", channelID)
+			},
+			PortalKey: generalKey,
+		},
+		CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
+			return true, nil
+		},
+	}
+	if generalPortal != nil && generalPortal.MXID != "" {
+		if len(topics) > 0 || generalPortal.Metadata.(*PortalMetadata).IsForumGeneral {
+			generalResync.GetChatInfoFunc = tc.GetChatInfo
+		}
+		if err = resultToError(tc.main.Bridge.QueueRemoteEvent(tc.userLogin, generalResync)); err != nil {
+			return err
+		}
+		readCtx, cancelRead := context.WithTimeout(ctx, 10*time.Second)
+		err = tc.syncChannelReadState(readCtx, channelID)
+		cancelRead()
+		if err != nil {
+			log.Err(err).Msg("Failed to sync channel read state after too long")
+		}
+	}
+	if len(topics) == 0 {
+		return nil
+	}
+	var oldestLastMessageID int
+	for _, topicID := range append(topics, 0) {
+		msg, err := tc.main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topicID), time.Now())
+		if err != nil {
+			return fmt.Errorf("failed to get last message of topic %d: %w", topicID, err)
+		} else if msg == nil {
+			continue
+		} else if _, msgID, err := ids.ParseMessageID(msg.ID); err == nil && (oldestLastMessageID == 0 || msgID < oldestLastMessageID) {
+			oldestLastMessageID = msgID
+		}
+	}
+	peer, _, err := tc.inputPeerForPortalID(ctx, generalKey.ID)
+	if err != nil {
+		log.Err(err).Msg("Failed to get input peer to sync forum topics")
+	} else if err = tc.syncForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, tgerr.FloodWaitWithMaxDuration(5*time.Second)); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+		log.Debug().Msg("Channel is no longer a forum, not syncing topics")
+	} else if err != nil {
+		log.Err(err).Msg("Failed to sync forum topics")
+	}
+	return nil
 }
 
 func (tc *TelegramClient) onDead() {
@@ -683,6 +738,15 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
 	err := tc.client.Run(ctx, func(ctx context.Context) error {
+		tc.notifyDefaultsLock.Lock()
+		clear(tc.notifyDefaults)
+		tc.notifyDefaultsRetryAt = time.Time{}
+		tc.notifyDefaultsLock.Unlock()
+		if !tc.metadata.IsBot {
+			for _, scope := range []tg.InputNotifyPeerClass{&tg.InputNotifyUsers{}, &tg.InputNotifyChats{}, &tg.InputNotifyBroadcasts{}} {
+				tc.getNotifyDefaults(ctx, scope)
+			}
+		}
 		tc.clientInitialized.Set()
 		if tc.reactionCapsStale.CompareAndSwap(true, false) {
 			go tc.resendCapabilities(ctx)
@@ -741,6 +805,13 @@ func (tc *TelegramClient) IsLoggedIn() bool {
 	return tc != nil && tc.client != nil &&
 		tc.clientInitialized.IsSet() && !tc.clientDone.IsSet() &&
 		tc.metadata.Session.HasAuthKey()
+}
+
+func (tc *TelegramClient) GetUserID() networkid.UserID {
+	if tc == nil {
+		return ""
+	}
+	return tc.userID
 }
 
 func (tc *TelegramClient) LogoutRemote(ctx context.Context) {

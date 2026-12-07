@@ -272,7 +272,7 @@ func hasEditTimeLimit(chat *tg.Channel) bool {
 func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, topic *tg.ForumTopic) {
 	info.Name = ptr.Ptr(topic.Title + " - " + *info.Name)
 	if topic.Closed {
-		info.Members.PowerLevels.EventsDefault = nobodyPowerLevel
+		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
 	}
 }
 
@@ -404,13 +404,72 @@ var (
 	_ userLocalDialog = (*tg.DialogCommunity)(nil)
 )
 
-func (tc *TelegramClient) fillUserLocalMeta(info *bridgev2.ChatInfo, dialog userLocalDialog) {
-	info.UserLocal = &bridgev2.UserLocalPortalInfo{}
-	notifySettings := dialog.GetNotifySettings()
-	if mu, ok := notifySettings.GetMuteUntil(); ok {
-		info.UserLocal.MutedUntil = ptr.Ptr(time.Unix(int64(mu), 0))
-	} else {
-		info.UserLocal.MutedUntil = &bridgev2.Unmuted
+func notifyScopeForPeer(peer tg.PeerClass, broadcast bool) tg.InputNotifyPeerClass {
+	switch peer.(type) {
+	case *tg.PeerUser:
+		return &tg.InputNotifyUsers{}
+	case *tg.PeerChannel:
+		if broadcast {
+			return &tg.InputNotifyBroadcasts{}
+		}
+	}
+	return &tg.InputNotifyChats{}
+}
+
+func (tc *TelegramClient) getNotifyDefaults(ctx context.Context, scope tg.InputNotifyPeerClass) *tg.PeerNotifySettings {
+	tc.notifyDefaultsLock.Lock()
+	settings, ok := tc.notifyDefaults[scope.TypeID()]
+	retryAt := tc.notifyDefaultsRetryAt
+	tc.notifyDefaultsLock.Unlock()
+	if ok {
+		return settings
+	} else if time.Now().Before(retryAt) {
+		return nil
+	}
+	settings, err := tc.client.API().AccountGetNotifySettings(ctx, scope)
+	tc.notifyDefaultsLock.Lock()
+	defer tc.notifyDefaultsLock.Unlock()
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Str("scope", scope.TypeName()).Msg("Failed to get default notification settings")
+		wait, _ := tgerr.AsFloodWait(err)
+		tc.notifyDefaultsRetryAt = time.Now().Add(max(wait, time.Minute))
+		return nil
+	} else if existing, ok := tc.notifyDefaults[scope.TypeID()]; ok {
+		return existing
+	}
+	tc.notifyDefaults[scope.TypeID()] = settings
+	return settings
+}
+
+func (tc *TelegramClient) getMutedUntil(ctx context.Context, scope tg.InputNotifyPeerClass, settings tg.PeerNotifySettings, parent *time.Time) *time.Time {
+	if tc.metadata.IsBot {
+		return nil
+	} else if mu, ok := settings.GetMuteUntil(); ok {
+		return ptr.Ptr(time.Unix(int64(mu), 0))
+	} else if parent != nil {
+		return parent
+	} else if defaults := tc.getNotifyDefaults(ctx, scope); defaults == nil {
+		return nil
+	} else if mu, ok = defaults.GetMuteUntil(); ok {
+		return ptr.Ptr(time.Unix(int64(mu), 0))
+	}
+	return &bridgev2.Unmuted
+}
+
+func (tc *TelegramClient) getForumMutedUntil(ctx context.Context, channelID int64) *time.Time {
+	up, err := tc.main.Bridge.DB.UserPortal.Get(ctx, tc.userLogin.UserLogin, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0))
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get forum mute")
+		return nil
+	} else if up == nil || up.MutedUntil.IsZero() {
+		return nil
+	}
+	return &up.MutedUntil
+}
+
+func (tc *TelegramClient) fillUserLocalMeta(ctx context.Context, info *bridgev2.ChatInfo, dialog userLocalDialog, scope tg.InputNotifyPeerClass) {
+	info.UserLocal = &bridgev2.UserLocalPortalInfo{
+		MutedUntil: tc.getMutedUntil(ctx, scope, dialog.GetNotifySettings(), nil),
 	}
 	if dialog.GetPinned() {
 		info.UserLocal.Tag = ptr.Ptr(event.RoomTagFavourite)
@@ -420,6 +479,7 @@ func (tc *TelegramClient) fillUserLocalMeta(info *bridgev2.ChatInfo, dialog user
 type realFullChat interface {
 	GetAvailableReactions() (value tg.ChatReactionsClass, ok bool)
 	GetTTLPeriod() (value int, ok bool)
+	GetNotifySettings() tg.PeerNotifySettings
 }
 
 var (
@@ -427,7 +487,7 @@ var (
 	_ realFullChat = (*tg.ChannelFull)(nil)
 )
 
-func (tc *TelegramClient) wrapFullChatInfo(portalID networkid.PortalID, fullChat *tg.MessagesChatFull) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
+func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID networkid.PortalID, fullChat *tg.MessagesChatFull) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
 	var chat tg.ChatClass
 	for _, c := range fullChat.GetChats() {
 		if c.GetID() == fullChat.FullChat.GetID() {
@@ -447,6 +507,13 @@ func (tc *TelegramClient) wrapFullChatInfo(portalID networkid.PortalID, fullChat
 	var newAllowedReactions []string
 	rfc, ok := fullChat.FullChat.(realFullChat)
 	if ok {
+		var scope tg.InputNotifyPeerClass = &tg.InputNotifyChats{}
+		if channel, ok := chat.(*tg.Channel); ok && channel.Broadcast {
+			scope = &tg.InputNotifyBroadcasts{}
+		}
+		info.UserLocal = &bridgev2.UserLocalPortalInfo{
+			MutedUntil: tc.getMutedUntil(ctx, scope, rfc.GetNotifySettings(), nil),
+		}
 		if reactions, ok := rfc.GetAvailableReactions(); ok {
 			switch typedReactions := reactions.(type) {
 			case *tg.ChatReactionsAll:
@@ -507,6 +574,10 @@ func (tc *TelegramClient) wrapFullChatInfo(portalID networkid.PortalID, fullChat
 		}
 	case *tg.ChannelFull:
 		mfm.ParticipantsHidden = !typedFullChat.CanViewParticipants || typedFullChat.ParticipantsHidden
+		if linkedChatID, ok := typedFullChat.GetLinkedChatID(); ok && !mfm.IsBroadcast && info.Members.PowerLevels != nil {
+			linkedChannelMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(linkedChatID))
+			info.Members.PowerLevels.SetExtraUser(linkedChannelMXID, *postMessagesPowerLevel)
+		}
 	case *tg.CommunityFull:
 	}
 
@@ -625,7 +696,21 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 
 	switch peerType {
 	case ids.PeerTypeUser:
-		return tc.getDMChatInfo(id)
+		info, err := tc.getDMChatInfo(id)
+		if err != nil {
+			return nil, err
+		} else if portal.MXID == "" && !tc.metadata.IsBot {
+			if inputPeer, _, err := tc.inputPeerForPortalID(ctx, portal.ID); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to get input peer to get notification settings")
+			} else if settings, err := tc.client.API().AccountGetNotifySettings(ctx, &tg.InputNotifyPeer{Peer: inputPeer}); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to get notification settings")
+			} else {
+				info.UserLocal = &bridgev2.UserLocalPortalInfo{
+					MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyUsers{}, *settings, nil),
+				}
+			}
+		}
+		return info, nil
 	case ids.PeerTypeChat:
 		fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
 			return tc.client.API().MessagesGetFullChat(ctx, id)
@@ -633,7 +718,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			return nil, err
 		}
-		info, _, err := tc.wrapFullChatInfo(portal.ID, fullChat)
+		info, _, err := tc.wrapFullChatInfo(ctx, portal.ID, fullChat)
 		return info, err
 	case ids.PeerTypeChannel:
 		accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, id)
@@ -659,6 +744,9 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 				return nil, err
 			}
 			tc.overrideChatInfoWithTopic(info, topic)
+			info.UserLocal = &bridgev2.UserLocalPortalInfo{
+				MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyChats{}, topic.NotifySettings, tc.getForumMutedUntil(ctx, id)),
+			}
 			err = tc.fillTopicMembers(ctx, id, mfm, info.Members)
 			if err != nil {
 				zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
@@ -671,7 +759,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			return nil, err
 		}
-		info, mfm, err := tc.wrapFullChatInfo(portal.ID, fullChat)
+		info, mfm, err := tc.wrapFullChatInfo(ctx, portal.ID, fullChat)
 		if err != nil {
 			return nil, err
 		}
@@ -732,7 +820,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 	if !errors.Is(sendErr.Err, mautrix.MForbidden) || !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup {
 		return false
 	}
-	peerType, channelID, _, err := ids.ParsePortalID(sendErr.Portal.ID)
+	peerType, channelID, topicID, err := ids.ParsePortalID(sendErr.Portal.ID)
 	if err != nil || peerType != ids.PeerTypeChannel {
 		return false
 	}
@@ -741,7 +829,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		return false
 	}
 	senderType, userID, err := ids.ParseUserID(ghostID)
-	if err != nil || (senderType == ids.PeerTypeChannel && userID != channelID) {
+	if err != nil {
 		return false
 	}
 	checkKey := fmt.Sprintf("%s/%s", sendErr.Portal.ID, ghostID)
@@ -767,7 +855,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 			log.Err(err).Msg("Failed to get chat info to check forbidden sender")
 			return false
 		}
-		log.Debug().Msg("Updating power levels after homeserver rejected anonymous admin message")
+		log.Debug().Msg("Updating power levels after homeserver rejected channel message")
 		sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
 			Members: &bridgev2.ChatMemberList{PowerLevels: info.Members.PowerLevels},
 		}, tc.userLogin, nil, time.Time{})
@@ -823,8 +911,21 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		return false
 	}
 	requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
-	if member.PowerLevel == nil || *member.PowerLevel < requiredLevel ||
-		*member.PowerLevel <= pl.GetUserLevel(sendErr.Intent.GetMXID()) {
+	if member.PowerLevel == nil {
+		return false
+	}
+	var powerLevels *bridgev2.PowerLevelOverrides
+	if *member.PowerLevel < requiredLevel {
+		if topicID <= 0 {
+			return false
+		}
+		info, err := tc.getChatInfo(ctx, sendErr.Portal)
+		if err != nil {
+			log.Err(err).Msg("Failed to get chat info to check forbidden sender")
+			return false
+		}
+		powerLevels = info.Members.PowerLevels
+	} else if *member.PowerLevel <= pl.GetUserLevel(sendErr.Intent.GetMXID()) {
 		return false
 	}
 	log.Debug().
@@ -832,10 +933,10 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		Int("member_count", len(members)).
 		Msg("Updating power levels after homeserver rejected message")
 	sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
-		Members: &bridgev2.ChatMemberList{MemberMap: members},
+		Members: &bridgev2.ChatMemberList{MemberMap: members, PowerLevels: powerLevels},
 	}, tc.userLogin, nil, time.Time{})
 	pl, err = tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
-	if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < requiredLevel {
+	if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)) {
 		return false
 	}
 	tc.forbiddenSenderChecks.Delete(checkKey)
