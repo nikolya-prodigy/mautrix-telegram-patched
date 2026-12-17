@@ -81,6 +81,23 @@ func (tc *TelegramClient) computeReactionsList(ctx context.Context, peer tg.Peer
 		}
 	}
 
+	isFull = len(reactionsList) == totalCount
+	if tc.main.Config.PortalApproval.Enabled {
+		// Filter before transferring emoji: bridgev2 would create a ghost for
+		// every sender handed to reaction sync or backfill.
+		filtered := make([]tg.MessagePeerReaction, 0, len(reactionsList))
+		for _, reaction := range reactionsList {
+			allowed, err := tc.allowReactionSender(ctx, tc.computeReactionSender(ctx, reaction))
+			if err != nil {
+				return nil, false, nil, err
+			}
+			if allowed {
+				filtered = append(filtered, reaction)
+			}
+		}
+		reactionsList = filtered
+	}
+
 	var customEmojiIDs []int64
 	for _, reaction := range reactionsList {
 		if e, ok := reaction.Reaction.(*tg.ReactionCustomEmoji); ok {
@@ -92,7 +109,22 @@ func (tc *TelegramClient) computeReactionsList(ctx context.Context, peer tg.Peer
 	if err != nil {
 		return nil, false, nil, err
 	}
-	return reactionsList, len(reactionsList) == totalCount, customEmojis, nil
+	return reactionsList, isFull, customEmojis, nil
+}
+
+func (tc *TelegramClient) allowReactionSender(ctx context.Context, sender bridgev2.EventSender) (bool, error) {
+	if !tc.main.Config.PortalApproval.Enabled || sender.IsFromMe {
+		return true, nil
+	}
+	if sender.SenderLogin != "" && tc.main.Bridge.GetCachedUserLoginByID(sender.SenderLogin) != nil {
+		return true, nil
+	}
+	ghost, err := tc.getGhostByIDWithPolicy(ctx, sender.Sender, createReasonMessageConversion, false)
+	if err != nil {
+		return false, fmt.Errorf("failed to check reaction sender: %w", err)
+	}
+	// A failed profile sync may have left an empty ghost row.
+	return ghost != nil && (ghost.NameSet || ghost.AvatarSet), nil
 }
 
 func computeEmojiAndID(reaction tg.ReactionClass, customEmojis map[networkid.EmojiID]emojis.EmojiInfo) (emojiID networkid.EmojiID, emoji string, err error) {

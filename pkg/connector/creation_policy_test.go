@@ -19,10 +19,12 @@ import (
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/util/dbutil"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
+	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
@@ -63,6 +65,48 @@ func TestPollCapabilitiesDoNotCreateGhosts(t *testing.T) {
 	var count int
 	require.NoError(t, bridgeDB.QueryRow(context.Background(), "SELECT COUNT(*) FROM ghost").Scan(&count))
 	require.Zero(t, count)
+}
+
+type policyMatrix struct{ bridgev2.MatrixConnector }
+
+func (policyMatrix) Init(*bridgev2.Bridge)                           {}
+func (policyMatrix) BotIntent() bridgev2.MatrixAPI                   { return nil }
+func (policyMatrix) GhostIntent(networkid.UserID) bridgev2.MatrixAPI { return nil }
+
+func TestReactionSyncOnlyIncludesKnownSenders(t *testing.T) {
+	ctx := context.Background()
+	tc := &TelegramClient{
+		telegramUserID: 1, main: &TelegramConnector{},
+		metadata: &UserLoginMetadata{IsBot: true},
+	}
+	br := bridgev2.NewBridge("", newPolicyTestDatabase(t).Database, zerolog.Nop(), nil, policyMatrix{}, tc.main, commands.NewProcessor)
+	tc.main.Config.PortalApproval.Enabled = true
+	for _, id := range []int64{2, 3} {
+		require.NoError(t, br.DB.Ghost.Insert(ctx, &database.Ghost{
+			ID: ids.MakeUserID(id), NameSet: id == 2, Metadata: &GhostMetadata{},
+		}))
+	}
+	peer := &tg.PeerChannel{ChannelID: 42}
+	input := tg.MessageReactions{Results: []tg.ReactionCount{{Count: 4}}}
+	for _, id := range []int64{1, 2, 3, 4} {
+		input.RecentReactions = append(input.RecentReactions, tg.MessagePeerReaction{
+			PeerID: &tg.PeerUser{UserID: id}, Reaction: &tg.ReactionEmoji{Emoticon: "x"},
+		})
+	}
+	data, err := tc.prepareReactionSync(ctx, peer, 42, input)
+	require.NoError(t, err)
+	require.True(t, data.HasAllUsers)
+	require.Len(t, data.Users, 2)
+	require.Contains(t, data.Users, ids.MakeUserID(1))
+	require.Contains(t, data.Users, ids.MakeUserID(2))
+	ghost, err := br.DB.Ghost.GetByID(ctx, ids.MakeUserID(4))
+	require.NoError(t, err)
+	require.Nil(t, ghost)
+
+	tc.main.Config.PortalApproval.Enabled = false
+	data, err = tc.prepareReactionSync(ctx, peer, 42, input)
+	require.NoError(t, err)
+	require.Len(t, data.Users, 4)
 }
 
 func TestDialogMigrationSkipsUnbridgedChats(t *testing.T) {

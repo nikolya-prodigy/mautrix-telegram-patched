@@ -1220,6 +1220,9 @@ func (tc *TelegramClient) onBotMessageReaction(ctx context.Context, update *tg.U
 			Msg("Unexpected actor type in bot message reaction")
 		return nil
 	}
+	if allowed, err := tc.allowReactionSender(ctx, eventSender); err != nil || !allowed {
+		return err
+	}
 	var customEmojiIDs []int64
 	for _, reaction := range update.NewReactions {
 		if e, ok := reaction.(*tg.ReactionCustomEmoji); ok {
