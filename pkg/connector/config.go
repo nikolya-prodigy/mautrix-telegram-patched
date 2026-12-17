@@ -102,6 +102,7 @@ type TelegramConfig struct {
 	} `yaml:"ping"`
 
 	ProxyConfig ProxyConfig `yaml:"proxy"`
+	ProxyDCs    []int       `yaml:"proxy_dcs"`
 
 	PortalApproval PortalApprovalConfig `yaml:"portal_approval"`
 
@@ -220,6 +221,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str|up.Null, "proxy", "address")
 	helper.Copy(up.Str|up.Null, "proxy", "username")
 	helper.Copy(up.Str|up.Null, "proxy", "password")
+	helper.Copy(up.List, "proxy_dcs")
 	helper.Copy(up.Bool, "portal_approval", "enabled")
 	helper.Copy(up.Bool, "portal_approval", "auto_create", "private_chats")
 	helper.Copy(up.Bool, "portal_approval", "auto_create", "bots")

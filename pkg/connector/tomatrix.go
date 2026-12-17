@@ -830,7 +830,7 @@ func (tc *TelegramClient) webpageToBeeperLinkPreview(ctx context.Context, portal
 
 	if photo, ok := webpage.Photo.(*tg.Photo); ok && (!tc.main.Config.VideoURLPreviewAsFile || unwrapWebPage(msgMedia) == nil) {
 		var fileInfo *event.FileInfo
-		transferer := media.NewTransferer(tc.client.API()).WithPhoto(photo)
+		transferer := media.NewTransferer(tc.client.API()).WithRoomID(portal.MXID).WithPhoto(photo)
 		if tc.main.useDirectMedia {
 			preview.ImageURL, fileInfo, err = transferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msg.ID, true, 0)
 		} else {
@@ -1306,7 +1306,7 @@ func convertLocation(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart 
 			GeoURI:        geoURI,
 			Body:          fmt.Sprintf("%s: %s\n%s", note, body, url),
 			Format:        event.FormatHTML,
-			FormattedBody: fmt.Sprintf(`%s: <a href="%s">%s</a>`, note, url, body),
+			FormattedBody: fmt.Sprintf(`%s: <a href="%s">%s</a>`, html.EscapeString(note), url, html.EscapeString(body)),
 		},
 		Extra: extra,
 	}

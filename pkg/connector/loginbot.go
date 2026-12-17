@@ -19,8 +19,10 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/l10n"
@@ -71,14 +73,9 @@ func (bl *BotLogin) SubmitUserInput(ctx context.Context, input map[string]string
 	ctx = log.WithContext(ctx)
 
 	botToken := input[LoginStepIDBotToken]
-	dialFunc, err := GetProxyDialFunc(bl.main.Config.ProxyConfig)
+	httpClient, err := bl.main.getBotAPIHTTPClient(ctx)
 	if err != nil {
 		return nil, err
-	}
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: dialFunc,
-		},
 	}
 	err = logoutBotAPI(ctx, botToken, httpClient)
 	if err != nil {
@@ -106,10 +103,16 @@ type botAPIResponse struct {
 
 func logoutBotAPI(ctx context.Context, token string, client *http.Client) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+token+"/logOut", nil)
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		err = urlErr.Err
+	}
 	if err != nil {
 		return fmt.Errorf("failed to prepare request: %w", err)
 	}
 	resp, err := client.Do(req)
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		err = urlErr.Err
+	}
 	if err != nil {
 		return fmt.Errorf("failed to send request: %w", err)
 	}
